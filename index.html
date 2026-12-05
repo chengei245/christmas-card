@@ -250,6 +250,10 @@
       animation: spinSlow 6s linear infinite;
     }
 
+    .icon-btn.pulse-hint {
+      animation: pulseGold 2.4s ease-in-out infinite;
+    }
+
     @keyframes spinSlow {
       from { transform: rotate(0deg); }
       to { transform: rotate(360deg); }
@@ -1062,7 +1066,7 @@
         }
 
         const cloneMusicBtn = clone.querySelector('#music-btn');
-        if (cloneMusicBtn) cloneMusicBtn.classList.remove('playing');
+        if (cloneMusicBtn) cloneMusicBtn.classList.remove('playing', 'pulse-hint');
 
         const cloneGlow = clone.querySelector('#ambient-glow');
         if (cloneGlow) cloneGlow.className = 'ambient-glow';
@@ -1202,7 +1206,11 @@
         }
 
         scheduleNext() {
-          if (!this.isPlaying) return;
+          if (!this.isPlaying || !this.ctx || this.ctx.state !== 'running') return;
+          if (this.timerId) {
+            clearTimeout(this.timerId);
+            this.timerId = null;
+          }
           const [freq, beats] = this.melody[this.stepIndex];
           const durMs = beats * this.beatMs;
           if (freq > 0) {
@@ -1225,8 +1233,20 @@
         start() {
           if (this.isPlaying) return;
           if (!this.ensureContext()) return;
+          if (this.timerId) {
+            clearTimeout(this.timerId);
+            this.timerId = null;
+          }
           this.isPlaying = true;
-          this.scheduleNext();
+          if (this.ctx.state === 'running') {
+            this.scheduleNext();
+          } else {
+            this.ctx.resume().then(() => {
+              if (this.isPlaying && !this.timerId && this.ctx && this.ctx.state === 'running') {
+                this.scheduleNext();
+              }
+            }).catch(() => {});
+          }
         }
 
         stop() {
@@ -1240,16 +1260,79 @@
 
       const musicPlayer = new MusicBoxPlayer();
       const musicBtn = document.getElementById('music-btn');
+      let userMuted = false;
+      let pendingAutoPlay = false;
 
       function setMusicPlayingUi(playing) {
         musicBtn.classList.toggle('playing', playing);
+        if (playing) {
+          musicBtn.classList.remove('pulse-hint');
+        }
+      }
+
+      function removeUnlockListeners() {
+        window.removeEventListener('pointerdown', unlockMusicOnFirstGesture, true);
+        window.removeEventListener('touchstart', unlockMusicOnFirstGesture, true);
+        window.removeEventListener('keydown', unlockMusicOnFirstGesture, true);
+      }
+
+      function unlockMusicOnFirstGesture(e) {
+        if (!pendingAutoPlay || userMuted) return;
+        if (e.target && musicBtn.contains(e.target)) return;
+        pendingAutoPlay = false;
+        removeUnlockListeners();
+        musicPlayer.start();
+        setMusicPlayingUi(true);
+      }
+
+      function tryAutoStartMusic() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        if (!musicPlayer.ctx) {
+          musicPlayer.ctx = new AudioCtx();
+        }
+        const ctx = musicPlayer.ctx;
+        if (ctx.state === 'running') {
+          musicPlayer.start();
+          setMusicPlayingUi(true);
+          return;
+        }
+        // 浏览器策略要求首次手势才能发声时：先挂起待唤醒，首次触碰/拖动信封即刻连贯响起
+        pendingAutoPlay = true;
+        musicBtn.classList.add('pulse-hint');
+        window.addEventListener('pointerdown', unlockMusicOnFirstGesture, true);
+        window.addEventListener('touchstart', unlockMusicOnFirstGesture, true);
+        window.addEventListener('keydown', unlockMusicOnFirstGesture, true);
+
+        ctx.resume().then(() => {
+          if (ctx.state === 'running' && pendingAutoPlay && !userMuted) {
+            pendingAutoPlay = false;
+            removeUnlockListeners();
+            musicPlayer.start();
+            setMusicPlayingUi(true);
+          }
+        }).catch(() => {});
       }
 
       musicBtn.addEventListener('click', () => {
+        if (pendingAutoPlay) {
+          pendingAutoPlay = false;
+          removeUnlockListeners();
+          userMuted = false;
+          musicPlayer.start();
+          setMusicPlayingUi(true);
+          showToast('♪ 八音盒圣诞旋律已开启', 1800);
+          return;
+        }
         const playing = musicPlayer.toggle();
+        userMuted = !playing;
         setMusicPlayingUi(playing);
+        musicBtn.classList.remove('pulse-hint');
         showToast(playing ? '♪ 八音盒圣诞旋律已开启' : '♪ 音乐已暂停', 1800);
       });
+
+      // 打开链接立即尝试播放音乐
+      tryAutoStartMusic();
 
       /* =========================================================
        * 5. Three.js 多 CDN 自动容灾加载
@@ -2388,10 +2471,16 @@
           envHitMesh.visible = false;
           container.style.cursor = 'grab';
 
-          // 明确点击手势：直接合法启动背景音乐 + 拆封和弦铃音
-          musicPlayer.playMagicChime();
-          musicPlayer.start();
-          setMusicPlayingUi(true);
+          // 仅在未被用户主动静音且尚未开播时启动音乐，绝不重叠播放
+          if (!userMuted) {
+            pendingAutoPlay = false;
+            removeUnlockListeners();
+            if (!musicPlayer.isPlaying) {
+              musicPlayer.playMagicChime();
+              musicPlayer.start();
+            }
+            setMusicPlayingUi(true);
+          }
 
           // 相机平滑过渡至圣诞树最佳全景视角
           orbit.targetYaw = 0.25;
